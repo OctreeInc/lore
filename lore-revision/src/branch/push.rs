@@ -863,9 +863,14 @@ struct TargetRevision {
 #[lore_macro::test_pub]
 #[derive(Debug)]
 pub(crate) struct TargetOrder {
-    /// The targets to finish first: those pushing a revision this target's revisions link, and for
-    /// a layer the pushing repository, as a failed push leaves its layers alone.
+    /// The targets to push first: those pushing a revision this target's revisions link. A failure
+    /// of one holds this target back.
     after: Vec<usize>,
+    /// The targets to finish first, pushed or failed: for a layer, the pushing repository. A layer
+    /// and a linked repository have branch heads of their own, so a pushing repository whose push
+    /// is refused, or whose branch has diverged, does not keep revisions they already hold from
+    /// their own remotes; the push still fails with the refusal once they have been pushed.
+    finished_first: Vec<usize>,
     /// The first target of this target's repository. Targets of one repository push one at a
     /// time, so that they don't upload the same fragments at once.
     group: usize,
@@ -886,9 +891,11 @@ struct TargetCollection {
 /// [`MountPolicy::RequireOnRemote`] it reaches the repository's branch alone.
 ///
 /// Targets are planned a level of links at a time, [`MAX_CONCURRENT_TARGETS`] at once. Nothing is
-/// pushed yet, so a push that would fail at a diverged repository or layer, or at a link list it
-/// can't read, fails before it starts. `report` takes the pushing repository's view of the peer
-/// once its target is planned, so a push refused while planning reports it.
+/// pushed yet, so a push that would fail at a link list it can't read fails before it starts. A
+/// diverged repository or layer fails when it is pushed ([`diverged_refusal`]), except where
+/// [`MountPolicy::RequireOnRemote`] leaves the repository's branch alone to push. `report` takes the
+/// pushing repository's view of the peer once its target is planned, so a push refused while
+/// planning reports it.
 #[lore_macro::test_pub]
 async fn collect_targets(
     repository: Arc<RepositoryContext>,
@@ -934,8 +941,17 @@ async fn collect_targets(
     if let (Some(report), Some(root)) = (report, collection.targets.first()) {
         report.planned(&root.plan);
     }
-    refuse_diverged_targets(&mut collection.targets, run).await?;
+    recover_diverged_targets(&mut collection.targets, run).await?;
     if run.mounts == MountPolicy::RequireOnRemote {
+        if let Some(refusal) = collection
+            .targets
+            .first()
+            .and_then(|root| diverged_refusal(root, run))
+        {
+            return Err(report_failures(vec![
+                failed_push(refusal, &collection.targets, 0).await,
+            ]));
+        }
         return Ok(order_targets(collection.targets));
     }
     join_latest_links(&mut collection).await?;
@@ -1401,13 +1417,16 @@ fn order_targets(targets: Vec<PushTarget>) -> (Vec<PushTarget>, Vec<TargetOrder>
                 .filter(|&&(linked, revision)| targets[linked].plan.pushes(revision))
                 .map(|&(linked, _)| linked)
                 .collect();
-            if matches!(target.mount, Some(Mount::Layer(_))) {
-                after.push(0);
-            }
+            let finished_first = if matches!(target.mount, Some(Mount::Layer(_))) {
+                vec![0]
+            } else {
+                vec![]
+            };
             after.sort_unstable();
             after.dedup();
             TargetOrder {
                 after,
+                finished_first,
                 group: *groups.entry(target.repository.id).or_insert(position),
             }
         })
@@ -1415,15 +1434,14 @@ fn order_targets(targets: Vec<PushTarget>) -> (Vec<PushTarget>, Vec<TargetOrder>
     (targets, orders)
 }
 
-/// Fail the push before anything is pushed when the pushing repository or one of its layers has
-/// diverged: the peer holds revisions on its branch that the local history does not. A forced push
-/// or a fast-forward merge leaves that to the peer, as does a linked repository, whose refusal
-/// fails as [`LinkDivergent`].
-///
-/// A target whose revision the peer holds already, as a killed push leaves it, records that
-/// revision and pushes nothing, rather than failing ([`recover_diverged`]).
+/// Recover each diverged target of the pushing repository or a layer whose revision the peer holds
+/// already, as a killed push leaves it: it records that revision and pushes nothing
+/// ([`recover_diverged`]). A forced push or a fast-forward merge leaves divergence to the peer, as
+/// does a linked repository, whose refusal fails as [`LinkDivergent`]. A target left diverged fails
+/// when it is pushed ([`diverged_refusal`]); a recovery that cannot read what the peer holds fails
+/// the push before anything is pushed.
 #[lore_macro::test_pub]
-async fn refuse_diverged_targets(
+async fn recover_diverged_targets(
     targets: &mut [PushTarget],
     run: &PushRun,
 ) -> Result<(), PushError> {
@@ -1436,24 +1454,35 @@ async fn refuse_diverged_targets(
         if target.repository.is_link() || !target.plan.diverged {
             continue;
         }
-        let err = match Box::pin(recover_diverged(&mut targets[position])).await {
-            Ok(true) => continue,
-            Ok(false) => {
-                lore_debug!(
-                    "Branch divergence detected on branch {}",
-                    targets[position].branch
-                );
-                diverged_error()
-            }
-            Err(err) => err,
-        };
-        send_branch_push_event(&targets[position]);
-        failures.push(failed_push(err, targets, position).await);
+        if let Err(err) = Box::pin(recover_diverged(&mut targets[position])).await {
+            send_branch_push_event(&targets[position]);
+            failures.push(failed_push(err, targets, position).await);
+        }
     }
     if failures.is_empty() {
         return Ok(());
     }
     Err(report_failures(failures))
+}
+
+/// The refusal of a target whose branch has diverged: the peer holds revisions on it that the local
+/// history does not, and [`recover_diverged_targets`] did not recover it. A forced push or a
+/// fast-forward merge leaves that to the peer, as does a linked repository, whose refusal fails as
+/// [`LinkDivergent`].
+///
+/// The target fails without pushing anything, and only the targets that link its revisions are
+/// held back with it, so a diverged pushing repository still lets its layers and linked
+/// repositories push the revisions they hold to their own remotes (see [`TargetOrder`]).
+#[lore_macro::test_pub]
+fn diverged_refusal(target: &PushTarget, run: &PushRun) -> Option<PushError> {
+    if run.fast_forward_merge || run.force || target.repository.is_link() || !target.plan.diverged
+    {
+        return None;
+    }
+    send_branch_push_event(target);
+    lore_debug!("Branch divergence detected on branch {}", target.branch);
+    Some(diverged_error())
+}
 }
 
 /// Recover `target`, a diverged target of the pushing repository or a layer, where the peer holds
@@ -1487,7 +1516,12 @@ async fn push_targets(
 ) -> Result<(), PushError> {
     let mut failures = schedule_targets(orders, |target| {
         let report = if target == 0 { report.take() } else { None };
-        push_target(&targets[target], token, run, report)
+        async move {
+            if let Some(refusal) = diverged_refusal(&targets[target], run) {
+                return Err(refusal);
+            }
+            push_target(&targets[target], token, run, report).await
+        }
     })
     .await;
     if failures.is_empty() {
@@ -1525,7 +1559,8 @@ fn target_in_cycle(orders: &[TargetOrder], states: &[TargetState]) -> Option<usi
         for (target, order) in orders.iter().enumerate() {
             if !held[target]
                 && states[target] == TargetState::Waiting
-                && order.after.iter().any(|&after| held[after])
+                && (order.after.iter().any(|&after| held[after])
+                    || order.finished_first.iter().any(|&first| held[first]))
             {
                 held[target] = true;
                 changed = true;
@@ -1577,6 +1612,9 @@ where
                     .after
                     .iter()
                     .all(|&after| states[after] == TargetState::Pushed)
+                || !order.finished_first.iter().all(|&first| {
+                    matches!(states[first], TargetState::Pushed | TargetState::Failed)
+                })
             {
                 continue;
             }
