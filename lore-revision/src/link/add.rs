@@ -27,6 +27,7 @@ use crate::link::LoreLinkChangeEventData;
 use crate::lore::Address;
 use crate::lore::BranchId;
 use crate::lore::Hash;
+use crate::lore::RepositoryId;
 use crate::lore::execution_context;
 use crate::lore_debug;
 use crate::node::Node;
@@ -53,6 +54,13 @@ use crate::state::StateNodeChildrenIterator;
 use crate::util::path::RelativePath;
 use crate::util::path::RelativePathBuf;
 use crate::util::url::same_server;
+
+fn explicit_repository_id(identifier: &str) -> Option<RepositoryId> {
+    identifier
+        .parse::<RepositoryId>()
+        .ok()
+        .filter(|id| !id.is_zero())
+}
 
 pub async fn add(
     repository: Arc<RepositoryContext>,
@@ -544,6 +552,14 @@ async fn resolve_identifier(
     repository: &RepositoryContext,
     link_identifier: String,
 ) -> Result<RepositoryData, LinkError> {
+    // Exact IDs reach the module resolver without consulting the parent remote.
+    if let Some(id) = explicit_repository_id(&link_identifier) {
+        return Ok(RepositoryData {
+            id,
+            name: link_identifier,
+            metadata: Hash::default(),
+        });
+    }
     let parent_remote = repository::load_repository_config_from_dot_dir(repository.dot_dir_path()?)
         .forward::<LinkError>("reading the repository remote")?
         .remote_url
