@@ -1578,8 +1578,21 @@ fn covering_answers_each_bound_that_decides_it() {
     assert!(!covers(&braced, "alt/b"));
     assert!(covers(&braced, "alt/untouched"));
 
-    // Nothing to exclude at all covers everything, the root included.
+    // Driveline's fork: a loaded view always keeps the root `.driveline`
+    // folder out, so an empty view file covers everything but that folder,
+    // and so not the root that holds it.
     let open = view_filter(&dir, "empty", &[]);
+    assert!(covers(&open, "engine"));
+    assert!(!covers(&open, ".driveline"));
+    assert!(!open.covers_subtree(
+        FilterStates::ROOT,
+        &RelativePath::new(),
+        0,
+        FilterMode::View
+    ));
+
+    // Nothing to exclude at all covers everything, the root included.
+    let open = lore_revision::filter::Filter::default();
     assert!(covers(&open, "engine"));
     assert!(open.covers_subtree(
         FilterStates::ROOT,
@@ -1677,8 +1690,11 @@ fn with_view_does_not_inherit_folded_verdicts() {
     let mut second = FilterInstance::default();
     second.add_exclusion("/*").expect("exclude");
     second.add_inclusion("/engine").expect("include");
+    // Driveline's fork: `load_view` and `with_view` each add the one rule
+    // keeping the root `.driveline` folder out, so the two views are of
+    // equal length once `with_view` has added it to `second`.
     assert_eq!(
-        second.len(),
+        second.len() + 1,
         first.view.len(),
         "the two views have to be the same length to be the case this tests"
     );

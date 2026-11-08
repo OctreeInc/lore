@@ -1322,3 +1322,21 @@ fn a_folder_s_own_view_still_applies() {
     assert!(filter.excludes_tree(&path(".driveline/proof-marker.txt"), false, FilterMode::View));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Driveline's fork: a view swapped in through `with_view`, which is how a
+/// sync that changes the view builds the one it leaves the folder under,
+/// keeps the root `.driveline` folder out as well, and only the root one.
+#[test]
+fn a_view_a_sync_swaps_in_keeps_the_root_driveline_folder_out() {
+    use lore_revision::filter::{load, FilterMode};
+    let missing = std::env::temp_dir().join("lore-filter-test-no-such-rules");
+    let filter = load(&missing, &missing).expect("load with no rules");
+    let mut replacement = FilterInstance::default();
+    replacement.add_exclusion("/Content/Textures").expect("exclude");
+    let swapped = filter.with_view(replacement);
+    let path = |p: &str| RelativePath::new_from_initial_path(p).expect("Path create");
+    assert!(swapped.excludes_tree(&path(".driveline/anchor.json"), false, FilterMode::View));
+    assert!(swapped.excludes_tree(&path("Content/Textures/Panel.txt"), false, FilterMode::View));
+    assert!(!swapped.excludes_tree(&path("Content/.driveline/x.txt"), false, FilterMode::View));
+    assert!(!swapped.excludes_tree(&path("README.txt"), false, FilterMode::View));
+}
