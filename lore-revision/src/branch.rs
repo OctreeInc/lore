@@ -5296,7 +5296,7 @@ pub async fn diff3_with_source_cap(
 
     // Boxed: a cold path, run once a diff, whose history walks would otherwise make the diff's
     // future as large as theirs.
-    let (base_revision, merges) = Box::pin(resolve_diff3_base_and_merges(
+    let (base_revision, merges) = Box::pin(diff3_base_for_merge(
         repository.clone(),
         source_branch,
         source_revision,
@@ -5656,6 +5656,48 @@ pub async fn resolve_diff3_base_and_merges(
     }
 
     Ok((base_revision, merges))
+}
+
+/// [`resolve_diff3_base_and_merges`], except that one branch against itself whose
+/// two revisions share no history gets the zero revision, the empty tree.
+///
+/// Driveline: on a branch every revision descends from its first save, so this
+/// is two first saves made apart (two computers each saving a new project
+/// before seeing the other's). Their honest base is the empty tree: what only
+/// one side added comes in cleanly, what both added alike matches, and only
+/// what both added differently conflicts. Refusing left the branch unmergeable
+/// for good.
+#[lore_macro::test_pub]
+async fn diff3_base_for_merge(
+    repository: Arc<RepositoryContext>,
+    source_branch: BranchId,
+    source_revision: Hash,
+    target_branch: BranchId,
+    target_revision: Hash,
+) -> Result<(Hash, revision::MergesAcross), BranchError> {
+    match resolve_diff3_base_and_merges(
+        repository,
+        source_branch,
+        source_revision,
+        target_branch,
+        target_revision,
+    )
+    .await
+    {
+        Err(err) if source_branch == target_branch && unrelated_first_saves(&err) => {
+            lore_warn!(
+                "Revisions {source_revision} and {target_revision} of branch {source_branch} share no history; merging them against the empty tree"
+            );
+            Ok((Hash::default(), revision::MergesAcross::Unknown))
+        }
+        other => other,
+    }
+}
+
+/// Whether `err` is [`resolve_diff3_base_and_merges`]' answer for two revisions that share
+/// no history at all.
+fn unrelated_first_saves(err: &BranchError) -> bool {
+    matches!(err, BranchError::Divergent(_))
 }
 
 /// `diff3` minus the streaming wrapper. Resolves the common ancestor
