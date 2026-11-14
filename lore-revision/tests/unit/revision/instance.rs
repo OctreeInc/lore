@@ -408,6 +408,7 @@ pub(super) async fn start_merge(
             no_commit,
             scope: branch::merge::MergeScope::MainOnly,
             inherit_metadata: MetadataInherit::default(),
+            commit_metadata: Vec::new(),
         },
     ))
     .await
