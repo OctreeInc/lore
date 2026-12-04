@@ -2018,8 +2018,9 @@ mod place {
         .await;
     }
 
-    /// A push refused while planning, as diverged, fails with `BranchAdvanced` and reports what it
-    /// read of the remote.
+    /// A push of the branch alone refused while planning, as diverged, fails with `BranchAdvanced`
+    /// and reports what it read of the remote. A push of its mounts too plans the diverged target,
+    /// which then fails as `BranchAdvanced` when it is pushed, so its mounts still push.
     #[tokio::test]
     async fn a_push_refused_as_diverged_fails_branch_advanced_and_reports_the_remote() {
         Box::pin(with_execution(async {
@@ -2034,21 +2035,29 @@ mod place {
                 Arc::new(PagedRemote::new(branch(), remote).metadata(Hash::from([1; 32]))),
             );
             let mut report = PushReport::default();
+            let alone = PushRun {
+                mounts: MountPolicy::RequireOnRemote,
+                ..PushRun::default()
+            };
 
-            let collected = collect_targets(
-                client,
-                branch(),
-                local,
-                &PushRun::default(),
-                Some(&mut report),
-            )
-            .await;
+            let collected =
+                collect_targets(client.clone(), branch(), local, &alone, Some(&mut report)).await;
+            let with_mounts = PushRun::default();
+            let (targets, _) =
+                collect_targets(client, branch(), local, &with_mounts, None)
+                    .await
+                    .expect("a push of the mounts too plans a diverged target");
 
             assert!(
                 collected
                     .as_ref()
                     .is_err_and(|err| err.is_branch_advanced()),
                 "a diverged push is refused"
+            );
+            assert!(
+                diverged_refusal(&targets[0], &with_mounts)
+                    .is_some_and(|err| err.is_branch_advanced()),
+                "the diverged target is refused when it is pushed"
             );
             assert_eq!(
                 report,

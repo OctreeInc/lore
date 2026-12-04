@@ -913,7 +913,9 @@ async fn a_diff_warms_the_blocks_its_trees_differ_in_only_where_its_walk_reads_t
                 filter::from_instances(FilterInstance::default(), FilterInstance::default())
                     .expect("the repository filter"),
             ));
-            assert!(warms(&loaded, &loaded));
+            // The repository filter leaves the root `.driveline` folder out of the view, so a walk
+            // under it prunes and warms nothing, as under any narrowed view.
+            assert!(!warms(&loaded, &loaded));
             assert!(!may_warm_differing_blocks(
                 &loaded,
                 &loaded,
