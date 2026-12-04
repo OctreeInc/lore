@@ -2537,6 +2537,10 @@ mod push_backlog {
             lore_storage::MutableStore::hold_for_command(self.inner.clone()).await
         }
 
+        fn stored_typed_key(&self, key: Hash, key_type: KeyType) -> Hash {
+            self.inner.stored_typed_key(key, key_type)
+        }
+
         /// Joins the claim of the store this one wraps.
         fn try_join_claim(&self) -> Option<lore_storage::local::store_lock::StoreGuard> {
             self.inner.try_join_claim()
@@ -2590,8 +2594,12 @@ mod push_backlog {
             self: Arc<Self>,
             partition: Partition,
             key_type: KeyType,
+            consistency: lore_storage::ReadConsistency,
         ) -> Result<lore_storage::KeyValueStream, StoreError> {
-            self.inner.clone().list(partition, key_type).await
+            self.inner
+                .clone()
+                .list(partition, key_type, consistency)
+                .await
         }
 
         async fn flush(
@@ -2623,6 +2631,7 @@ mod push_backlog {
             immutable_store,
             watched.clone(),
             random::<RepositoryId>(),
+            allow_all_repositories(),
         ));
         let (branch, head) = LORE_CONTEXT
             .scope(execution.clone(), {
@@ -2703,6 +2712,7 @@ mod push_backlog {
     ) -> Result<PushResult, Status> {
         push(
             repository.clone(),
+            None,
             branch,
             tip,
             crate::util::test_support::PUSH_ANY,
@@ -2710,7 +2720,11 @@ mod push_backlog {
             false,
             DEFAULT_HISTORY_STEP_SIZE,
             RevisionListAcceleration::default(),
-            &mut PushReport::new(PushHandler::Legacy, Default::default()),
+            &mut PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            ),
         )
         .await
     }

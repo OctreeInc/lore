@@ -579,12 +579,26 @@ mod offer {
             "{refused:?}; {lost:?}"
         );
     }
-    /// What the revision service answers a push that is not a fast-forward, built the way the
-    /// transport builds it from the status.
-    fn not_a_fast_forward(latest: Hash) -> Result<BranchPushResponse, ProtocolError> {
-        Err(ProtocolError::from(tonic::Status::failed_precondition(
-            format!("Branch push is not a fast-forward; branch latest: {latest}"),
-        )))
+    /// What the revision service answers a push that is not a fast-forward, built the way Lore
+    /// Server marks its refusal and the transport maps it: `BranchAdvanced`, with the server's
+    /// reason on its trace.
+    fn not_a_fast_forward(latest: Hash) -> Result<BranchPushResponse, BranchPushError> {
+        Err(lore_transport::error::branch_push_error(
+            lore_transport::grpc::branch_advanced_status(
+                latest,
+                format!("Branch push is not a fast-forward; branch latest: {latest}"),
+            ),
+        ))
+    }
+
+    /// The same refusal from a server that predates the mark, which maps as any call's
+    /// `FAILED_PRECONDITION` does.
+    fn unmarked_not_a_fast_forward(latest: Hash) -> Result<BranchPushResponse, BranchPushError> {
+        Err(lore_transport::error::branch_push_error(
+            tonic::Status::failed_precondition(format!(
+                "Branch push is not a fast-forward; branch latest: {latest}"
+            )),
+        ))
     }
 
     /// DR-291: an offer that moves a backlog, refused with the head where the push expected it,
@@ -596,12 +610,17 @@ mod offer {
         let theirs = Hash::from([0x22; 32]);
         let cases = [
             ("naming the expected head", not_a_fast_forward(head), true),
+            (
+                "unmarked, naming the expected head",
+                unmarked_not_a_fast_forward(head),
+                true,
+            ),
             ("naming another head", not_a_fast_forward(theirs), false),
             (
                 "another refusal",
-                Err(ProtocolError::from(tonic::Status::failed_precondition(
-                    "Missing fragment",
-                ))),
+                Err(lore_transport::error::branch_push_error(
+                    tonic::Status::failed_precondition("Missing fragment"),
+                )),
                 false,
             ),
         ];

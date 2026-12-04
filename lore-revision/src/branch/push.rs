@@ -1483,7 +1483,6 @@ fn diverged_refusal(target: &PushTarget, run: &PushRun) -> Option<PushError> {
     lore_debug!("Branch divergence detected on branch {}", target.branch);
     Some(diverged_error())
 }
-}
 
 /// Recover `target`, a diverged target of the pushing repository or a layer, where the peer holds
 /// its revision already ([`record_pushed_divergent`]): leave it pushing nothing. Answers whether it
@@ -2192,7 +2191,7 @@ async fn push_target(
     let Some(mut started) = start_target(target, run.dry_run, report.as_deref_mut()).await? else {
         return Ok(());
     };
-    let moved_over = push_backlog(target, &mut run, fast_forward_merge).await?;
+    let moved_over = push_backlog(target, &mut started, run).await?;
     for pushed in &target.plan.revisions[moved_over..] {
         if pushed.local {
             push_local_revision(
@@ -2242,14 +2241,14 @@ async fn push_target(
 async fn push_backlog(
     target: &PushTarget,
     run: &mut TargetRun,
-    fast_forward_merge: bool,
+    push: &PushRun,
 ) -> Result<usize, PushError> {
     let repository = &target.repository;
     let branch = target.branch;
     let plan = &target.plan;
-    if execution_context().globals().dry_run()
-        || execution_context().globals().force()
-        || fast_forward_merge
+    if push.dry_run
+        || push.force
+        || push.fast_forward_merge
         || run.remote_latest.is_zero()
         || plan.revisions.len() < 2
         || plan.revisions.iter().any(|pushed| !pushed.local)

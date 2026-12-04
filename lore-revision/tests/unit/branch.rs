@@ -1764,7 +1764,7 @@ async fn first_saves_of_one_branch_are_diffed_against_the_empty_tree() {
         let theirs = write_branch_revision(&repository, Hash::default(), 1, 2).await;
         assert_ne!(mine, theirs);
 
-        let base =
+        let (base, _) =
             diff3_base_for_merge(repository.clone(), branch_id(1), theirs, branch_id(1), mine)
                 .await
                 .expect("two first saves of one branch have a base");
@@ -1805,7 +1805,7 @@ async fn saves_of_one_line_keep_their_shared_base() {
         let line = write_line(&repository, Hash::default(), 1, 2).await;
         let theirs = write_branch_revision(&repository, line[0], 2, 9).await;
 
-        let base = diff3_base_for_merge(
+        let (base, _) = diff3_base_for_merge(
             repository.clone(),
             branch_id(1),
             theirs,

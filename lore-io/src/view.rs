@@ -115,6 +115,7 @@ pub(crate) fn dir_stat() -> Stat {
         len: 0,
         modified: None,
         mode: None,
+        reparse_point: false,
     }
 }
 
@@ -124,6 +125,7 @@ pub(crate) fn file_stat(len: u64) -> Stat {
         len,
         modified: None,
         mode: None,
+        reparse_point: false,
     }
 }
 
