@@ -3010,6 +3010,32 @@ impl MergeCurrent {
 /// A change staged in `state_stage` inside a directory marked dirty as moved stages the
 /// directory's whole move, as staging inside it does.
 ///
+/// Driveline: realizes the changes [`verify_filesystem_for_changes`] left of a view change, carrying
+/// the working tree to the view `repository` filters with, as a sync given a view does: no staged
+/// state, not a merge, and every directory the new view excludes removed once emptied
+/// ([`EmptiedDirectories::Target`]). Upstream keeps [`realize_changes`] to the crate; this is the
+/// one public way in, for a caller that changes the view of a working tree itself.
+pub fn realize_view_change<'a>(
+    repository: Arc<RepositoryContext>,
+    operation: Arc<InstanceOperationImpl>,
+    verified: &'a VerifiedChanges,
+    stats: Arc<SyncRealizeStats>,
+) -> impl Future<Output = Result<(), SyncError>> + 'a {
+    realize_changes(
+        repository,
+        operation,
+        verified.changes.clone(),
+        &verified.kept,
+        None,
+        None,
+        false,
+        None,
+        Some(&EmptiedDirectories::Target),
+        false,
+        stats,
+    )
+}
+
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[lore_macro::test_pub]
 #[allow(clippy::manual_async_fn, clippy::too_many_arguments)]
