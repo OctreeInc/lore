@@ -998,6 +998,7 @@ mod create_stopped_before_its_head {
     use lore_revision::branch::DEFAULT_HISTORY_STEP_SIZE;
     use lore_revision::state::State;
     use lore_server::grpc::get_write_token;
+    use lore_server::grpc::handlers::branch_push;
     use lore_server::grpc::handlers::branch_push::PushHandler;
     use lore_server::grpc::handlers::branch_push::PushReport;
     use lore_server::grpc::handlers::branch_push::push;
@@ -1045,6 +1046,7 @@ mod create_stopped_before_its_head {
                 immutable_store.clone(),
                 mutable_store.clone(),
                 id,
+                allow_all_repositories(),
             ));
             Self {
                 id,
@@ -1086,6 +1088,7 @@ mod create_stopped_before_its_head {
                 creator: Some("alice".into()),
                 category: "default".into(),
                 stack: stack.iter().map(Into::into).collect(),
+                scope: None,
             });
             request.metadata_mut().insert_bin(
                 REPOSITORY_ID_KEY,
@@ -1111,6 +1114,7 @@ mod create_stopped_before_its_head {
         async fn push(&self, branch: BranchId, revision: Hash) -> Result<Hash, Status> {
             push(
                 self.repository.clone(),
+                None,
                 branch,
                 revision,
                 crate::util::test_support::PUSH_ANY,
@@ -1118,7 +1122,11 @@ mod create_stopped_before_its_head {
                 false,
                 DEFAULT_HISTORY_STEP_SIZE,
                 RevisionListAcceleration::default(),
-                &mut PushReport::new(PushHandler::V1, Default::default()),
+                &mut PushReport::new(
+                    PushHandler::V1,
+                    Default::default(),
+                    branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                ),
             )
             .await
             .map(|pushed| pushed.revision)

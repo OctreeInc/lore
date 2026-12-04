@@ -2655,6 +2655,7 @@ pub async fn create_at(
             branch,
             head,
             staged: None,
+            restored: false,
         });
     }
 

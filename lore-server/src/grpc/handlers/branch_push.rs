@@ -1219,6 +1219,7 @@ pub(crate) async fn push_loaded(
         PreparedPush::Chain { loaded, steps } => {
             store_chain_head(
                 repository,
+                local_tier,
                 branch,
                 latest,
                 loaded,
@@ -1438,7 +1439,8 @@ async fn prepare_push(
         // A push of several revisions moves the head once, to the tip, when the head is on
         // the tip's first-parent line (DR-291). Anything else is declined as it always was.
         if let Some(steps) =
-            verified_chain(repository, loaded.head, loaded.incoming.clone(), report).await?
+            verified_chain(repository, local_tier, loaded.head, loaded.incoming.clone(), report)
+                .await?
         {
             return Ok(PreparedPush::Chain { loaded, steps });
         }
@@ -1704,6 +1706,7 @@ async fn load_held_state(
 /// one fails the push, naming it, before anything moves.
 async fn verified_chain(
     repository: Arc<RepositoryContext>,
+    local_tier: Option<&Arc<dyn lore_storage::ImmutableStore>>,
     head: Hash,
     tip: Arc<State>,
     report: &mut PushReport,
@@ -1737,6 +1740,7 @@ async fn verified_chain(
     for step in &steps {
         let verified = verify_fragments(
             repository.clone(),
+            local_tier,
             step.parent.clone(),
             step.other.clone(),
             step.child.clone(),
@@ -1744,7 +1748,7 @@ async fn verified_chain(
         )
         .await;
         report.verified_at = Some(Instant::now());
-        report.verification_failed = verified.is_err();
+        report.verification_failure = PushFailure::of(&verified);
         verified?;
     }
 
@@ -1771,6 +1775,7 @@ fn step_revision_number(parent: &State, other: &Option<Arc<State>>) -> u64 {
 #[allow(clippy::too_many_arguments)]
 async fn store_chain_head(
     repository: Arc<RepositoryContext>,
+    local_tier: Option<&Arc<dyn lore_storage::ImmutableStore>>,
     branch: BranchId,
     latest: Hash,
     loaded: HeadAndIncoming,
@@ -1839,6 +1844,7 @@ async fn store_chain_head(
             let tip_step = steps.pop().expect("a chain holds at least the head");
             return store_new_head(
                 repository,
+                local_tier,
                 branch,
                 new_head,
                 HeadAndIncoming {
@@ -1858,7 +1864,15 @@ async fn store_chain_head(
             .await;
         }
         report.enter(PushPhase::Verify);
-        match verified_chain(repository.clone(), current, incoming.clone(), report).await? {
+        match verified_chain(
+            repository.clone(),
+            local_tier,
+            current,
+            incoming.clone(),
+            report,
+        )
+        .await?
+        {
             Some(moved) => {
                 report.enter(PushPhase::Commit);
                 steps = moved;
