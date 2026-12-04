@@ -1128,7 +1128,10 @@ impl<'a> Drop for SerializeFailureGuard<'a> {
 }
 
 impl ImmutableStoreBucket {
+    /// A writable store's read of a bucket; only the tests call it, the store itself reads
+    /// through [`Self::deserialize_files_in`] so a read-only store keeps a corrupt bucket.
     #[lore_macro::test_pub]
+    #[allow(dead_code)]
     async fn deserialize_files(path: PathBuf) -> Result<BucketFile, LocalImmutableStoreError> {
         Self::deserialize_files_in(path, false).await
     }
