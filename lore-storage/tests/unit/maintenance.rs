@@ -742,9 +742,9 @@ fn test_group(dir: &TempDir) -> Arc<lore_storage::local::immutable_store::Immuta
     use tokio::task::JoinSet;
 
     Arc::new(ImmutableStoreGroup {
-        bucket: [const { OnceLock::new() }; BUCKET_COUNT],
-        dirty: std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false)),
-        soft_dirty: std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false)),
+        bucket: lore_storage::local::lazy_slots::LazySlots::new(),
+        dirty: lore_storage::local::lazy_slots::LazyFlags::new(),
+        soft_dirty: lore_storage::local::lazy_slots::LazyFlags::new(),
         bucket_count: std::sync::atomic::AtomicUsize::new(
             lore_storage::local::fan_out::FAN_OUT_LEVEL_MAX,
         ),

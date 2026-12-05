@@ -235,7 +235,7 @@ async fn migrate_bucket(
     }
 
     if counts.migrated > 0 {
-        group.dirty[bucket_index].store(true, Ordering::Relaxed);
+        group.dirty.set(bucket_index, Ordering::Relaxed);
     }
 
     Ok(counts)
