@@ -3,6 +3,7 @@
 
 mod fan_out;
 mod immutable_store;
+mod lazy_slots;
 pub(crate) mod mutable_store;
 mod read_only;
 mod store_lock;
