@@ -397,14 +397,14 @@ pub struct ImmutableStoreGroup {
     /// `bucket()` call materializes the `Arc<RwLock<ImmutableStoreBucket>>`. Use
     /// `try_bucket()` for paths that must be a no-op when the slot has never been
     /// touched (flush of a clean slot, dirty-only scans, diagnostic iteration).
-    pub bucket: [OnceLock<Arc<RwLock<ImmutableStoreBucket>>>; BUCKET_COUNT],
+    pub bucket: crate::local::lazy_slots::LazySlots<Arc<RwLock<ImmutableStoreBucket>>>,
     /// Dirty flag per bucket, kept outside the bucket's `RwLock` so `flush_all`
     /// can scan for work with lock-free atomic loads.
     ///
     /// Set by an add, a modification or a delete, which is why it keeps the store's flock: a
     /// process must not sit on changes another process cannot see. A delayed flush and an
     /// immediate flush both write a bucket with this set.
-    pub dirty: [AtomicBool; BUCKET_COUNT],
+    pub dirty: crate::local::lazy_slots::LazyFlags,
     /// Set by an access stamp that moved [`ATIME_GRANULARITY_SECONDS`]. Access stamps rank
     /// fragments for eviction. A bucket with only this set differs from its file in access stamps
     /// and nothing else.
@@ -414,7 +414,7 @@ pub struct ImmutableStoreGroup {
     /// delayed flush leaves it, and a write of the bucket for any other reason carries its
     /// stamps. The store's answer about unflushed buckets ignores it, so stamps alone never hold
     /// the flock.
-    pub soft_dirty: [AtomicBool; BUCKET_COUNT],
+    pub soft_dirty: crate::local::lazy_slots::LazyFlags,
     /// Number of active buckets in this group. Slots `[0..bucket_count]` are addressable;
     /// `[bucket_count..BUCKET_COUNT]` are pre-allocated but unused (always empty, never dirty,
     /// never serialized). Loaded with `Relaxed` ordering — synchronization between fan-out and
@@ -485,8 +485,8 @@ impl ImmutableStoreGroup {
     /// Whether this bucket is changed, or holds an access stamp recorded since its last write.
     #[inline]
     pub fn needs_flush(&self, bucket_index: usize) -> bool {
-        self.dirty[bucket_index].load(atomic::Ordering::Relaxed)
-            || self.soft_dirty[bucket_index].load(atomic::Ordering::Relaxed)
+        self.dirty.load(bucket_index, atomic::Ordering::Relaxed)
+            || self.soft_dirty.load(bucket_index, atomic::Ordering::Relaxed)
     }
 
     /// Whether this bucket is changed since its last write.
@@ -508,11 +508,15 @@ impl ImmutableStoreGroup {
     /// holding only access stamps, or nothing, is scanned in full.
     fn pending_flush(&self) -> PendingFlush {
         let mut stamps = false;
-        for (dirty, stamped) in self.dirty.iter().zip(self.soft_dirty.iter()) {
-            if dirty.load(atomic::Ordering::Relaxed) {
+        for (dirty, stamped) in self
+            .dirty
+            .iter(atomic::Ordering::Relaxed)
+            .zip(self.soft_dirty.iter(atomic::Ordering::Relaxed))
+        {
+            if dirty {
                 return PendingFlush::Changes;
             }
-            stamps |= stamped.load(atomic::Ordering::Relaxed);
+            stamps |= stamped;
         }
         if stamps {
             PendingFlush::Stamps
@@ -553,8 +557,8 @@ impl ImmutableStoreGroup {
             if let Some(bucket) = self.try_bucket(slot) {
                 bucket.write().await.reset_content();
             }
-            self.dirty[slot].store(false, atomic::Ordering::Relaxed);
-            self.soft_dirty[slot].store(false, atomic::Ordering::Relaxed);
+            self.dirty.clear(slot, atomic::Ordering::Relaxed);
+            self.soft_dirty.clear(slot, atomic::Ordering::Relaxed);
         }
         self.bucket_count.store(count, atomic::Ordering::Relaxed);
         self.committed_level
@@ -569,14 +573,15 @@ impl ImmutableStoreGroup {
     /// first touch.
     #[inline]
     pub fn bucket(&self, idx: usize) -> &Arc<RwLock<ImmutableStoreBucket>> {
-        self.bucket[idx].get_or_init(|| Arc::new(RwLock::new(ImmutableStoreBucket::default())))
+        self.bucket
+            .get_or_init(idx, || Arc::new(RwLock::new(ImmutableStoreBucket::default())))
     }
 
     /// Return the bucket at `idx` only if it has been initialized. Never
     /// triggers materialization.
     #[inline]
     pub fn try_bucket(&self, idx: usize) -> Option<&Arc<RwLock<ImmutableStoreBucket>>> {
-        self.bucket[idx].get()
+        self.bucket.get(idx)
     }
 }
 
@@ -1422,9 +1427,9 @@ impl ImmutableStoreBucket {
         // A failed write re-arms the flag it claimed, so a bucket flushed only for its access
         // stamps stays a stamp rather than becoming a change that keeps the store claimed.
         let rearm = if changed {
-            &group.dirty[bucket_index]
+            group.dirty.at(bucket_index)
         } else {
-            &group.soft_dirty[bucket_index]
+            group.soft_dirty.at(bucket_index)
         };
         let mut failure_guard = SerializeFailureGuard::new(rearm);
 
@@ -1539,7 +1544,7 @@ impl ImmutableStoreBucket {
         }
 
         if file.mark_dirty || cleared {
-            group.dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+            group.dirty.set(bucket_index, atomic::Ordering::Relaxed);
         }
 
         atomic::fence(atomic::Ordering::Release);
@@ -1573,8 +1578,8 @@ impl ImmutableStoreBucket {
         // flush task has already claimed this bucket. A bucket that is only
         // soft-dirty — an access stamp and nothing else — is still worth writing, which
         // is how a read's stamp reaches disk.
-        let was_dirty = group.dirty[bucket_index].swap(false, atomic::Ordering::Acquire);
-        let was_stamped = group.soft_dirty[bucket_index].swap(false, atomic::Ordering::Acquire);
+        let was_dirty = group.dirty.take(bucket_index, atomic::Ordering::Acquire);
+        let was_stamped = group.soft_dirty.take(bucket_index, atomic::Ordering::Acquire);
         if !was_dirty && !was_stamped {
             return Ok(());
         }
@@ -1607,8 +1612,8 @@ impl ImmutableStoreBucket {
     ) -> Result<(), LocalImmutableStoreError> {
         let _lock = bucket.serialize_lock.clone().lock_owned().await;
 
-        group.dirty[bucket_index].swap(false, atomic::Ordering::Acquire);
-        group.soft_dirty[bucket_index].swap(false, atomic::Ordering::Acquire);
+        group.dirty.take(bucket_index, atomic::Ordering::Acquire);
+        group.soft_dirty.take(bucket_index, atomic::Ordering::Acquire);
 
         let final_path = format_bucket_path(path, group_index, bucket_index);
         let new_path = {
@@ -1715,7 +1720,7 @@ impl ImmutableStoreGroup {
     /// again when the write fails or is dropped, see [`SerializeFailureGuard`]; read without the
     /// lock, a group whose write is failing reads as clean.
     fn nothing_to_flush(&self) -> bool {
-        !self.fan_out_uncommitted() && !(0..self.dirty.len()).any(|bucket| self.needs_flush(bucket))
+        !self.fan_out_uncommitted() && !(0..BUCKET_COUNT).any(|bucket| self.needs_flush(bucket))
     }
 
     /// Whether a delayed flush must write the whole group when the store defers eviction writes.
@@ -1824,7 +1829,7 @@ impl ImmutableStoreGroup {
                 drop(flush_guard);
             }
 
-            for bucket_index in 0..group.bucket.len() {
+            for bucket_index in 0..BUCKET_COUNT {
                 // Atomic pre-check avoids acquiring the bucket RwLock for clean buckets.
                 if !group.is_dirty(bucket_index) {
                     continue;
@@ -2305,9 +2310,9 @@ impl LocalImmutableStore {
                 path
             });
             group.push(Arc::new(ImmutableStoreGroup {
-                bucket: [const { OnceLock::new() }; BUCKET_COUNT],
-                dirty: [const { AtomicBool::new(false) }; BUCKET_COUNT],
-                soft_dirty: [const { AtomicBool::new(false) }; BUCKET_COUNT],
+                bucket: crate::local::lazy_slots::LazySlots::new(),
+                dirty: crate::local::lazy_slots::LazyFlags::new(),
+                soft_dirty: crate::local::lazy_slots::LazyFlags::new(),
                 bucket_count: std::sync::atomic::AtomicUsize::new(level.count),
                 serialize_version: std::sync::atomic::AtomicU32::new(survey.serialize_version),
                 fan_out_threshold: settings.fan_out_threshold,
@@ -2803,7 +2808,7 @@ impl LocalImmutableStore {
                             }
                         }
                     }
-                    group.dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+                    group.dirty.set(bucket_index, atomic::Ordering::Relaxed);
                     drop(bucket);
 
                     let _flush_guard =
@@ -3368,7 +3373,7 @@ impl LocalImmutableStore {
                             current_flags = entry.data.flags;
                         }
 
-                        group.dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+                        group.dirty.set(bucket_index, atomic::Ordering::Relaxed);
 
                         lore_base::lore_trace!(
                             "Immutable store updated flags for {} from {} to {}",
@@ -3490,7 +3495,7 @@ impl LocalImmutableStore {
             }
         }
 
-        group.dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+        group.dirty.set(bucket_index, atomic::Ordering::Relaxed);
         Ok(StoreOutcome::Stored {
             flags: fragment_flags,
             pack_file,
@@ -3580,7 +3585,7 @@ impl LocalImmutableStore {
                 }
             } else {
                 if self.settings.atime {
-                    Self::stamp_last_access(data, &group.soft_dirty[bucket_index]);
+                    Self::stamp_last_access(data, group.soft_dirty.at(bucket_index));
                 }
 
                 *data
@@ -3740,7 +3745,7 @@ impl LocalImmutableStore {
             pack_offset: 0,
             last_access: 0,
         };
-        group.dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+        group.dirty.set(bucket_index, atomic::Ordering::Relaxed);
 
         Ok(if zero {
             Tombstone::Zero(original)
@@ -3776,7 +3781,7 @@ impl LocalImmutableStore {
                 &hash,
                 group.bucket_count.load(atomic::Ordering::Relaxed),
             );
-            group.dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+            group.dirty.set(bucket_index, atomic::Ordering::Relaxed);
             if group.fan_out_uncommitted() {
                 return flush_locked_group(
                     group,
@@ -3834,7 +3839,7 @@ impl LocalImmutableStore {
         let data = &mut bucket.entry[index].data;
         if data.flags == FragmentFlags::PayloadObliterated.bits() && data.pack_file == 0 {
             *data = original;
-            group.dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+            group.dirty.set(bucket_index, atomic::Ordering::Relaxed);
         }
     }
 
@@ -4072,7 +4077,7 @@ impl LocalImmutableStore {
             if bucket_eviction.entries == 0 {
                 continue;
             }
-            group.dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+            group.dirty.set(bucket_index, atomic::Ordering::Relaxed);
 
             total_evicted_size += bucket_eviction.bytes;
             total_evicted_count += bucket_eviction.payloads;
@@ -4399,7 +4404,7 @@ impl LocalImmutableStore {
                 let bucket = group.bucket(*bucket_index).clone();
                 let bucket_evicted = Self::evict_oldest_bucket(
                     bucket,
-                    &group.dirty[*bucket_index],
+                    group.dirty.at(*bucket_index),
                     target_capacity,
                     protect_local_fragment,
                 )
@@ -4909,7 +4914,7 @@ impl LocalImmutableStore {
         let mut hashed_bytes = 0;
         let group = &self.group[group_index];
         let buckets_start = bucket_index.unwrap_or(0);
-        let buckets_end = bucket_index.unwrap_or(group.bucket.len() - 1) + 1;
+        let buckets_end = bucket_index.unwrap_or(BUCKET_COUNT - 1) + 1;
         for bucket_index in buckets_start..buckets_end {
             let (entry, sorted_index) = {
                 let lock = group.bucket(bucket_index).read().await;
@@ -5147,7 +5152,7 @@ impl LocalImmutableStore {
                 return Ok(Rewrite::Interrupted);
             }
             // Every bucket write holds the flush lock and marks the bucket again if it fails.
-            if !group.dirty[bucket_index].load(atomic::Ordering::Relaxed) {
+            if !group.dirty.load(bucket_index, atomic::Ordering::Relaxed) {
                 continue;
             }
             crate::local::fan_out::commit_if_initial_level(
@@ -5290,7 +5295,7 @@ impl LocalImmutableStore {
                 _ => referenced = true,
             }
         }
-        group.dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+        group.dirty.set(bucket_index, atomic::Ordering::Relaxed);
 
         lore_base::lore_trace!(
             "Packstore compactor group {group_index} bucket {bucket_index} packfile {packfile} rewrote {} payloads, {copied_size} bytes",
@@ -5464,7 +5469,7 @@ impl LocalImmutableStore {
     async fn ensure_integrity(&self) {
         for group in self.group.iter() {
             let current_time = Self::last_access();
-            for bucket in group.bucket.iter().filter_map(|cell| cell.get()) {
+            for bucket in group.bucket.initialized() {
                 let bucket = bucket.read().await;
                 let mut previous_address = Address::default();
                 for index in bucket.sorted_index.iter() {
@@ -5485,7 +5490,7 @@ impl LocalImmutableStore {
     // For test purposes, mark all fragments in all buckets as durably stored
     pub async fn mark_all_as_durably_stored(&self) {
         for group in self.group.iter() {
-            for bucket in group.bucket.iter().filter_map(|cell| cell.get()) {
+            for bucket in group.bucket.initialized() {
                 let mut bucket = bucket.write().await;
                 for entry in bucket.entry.iter_mut() {
                     entry.data.flags = (entry.data.flags & !FragmentFlags::PayloadStored)
@@ -5528,10 +5533,7 @@ impl LockedStore for LocalImmutableStore {
     /// flags are not consulted.
     fn has_unflushed(&self) -> bool {
         self.group.iter().any(|group| {
-            group
-                .dirty
-                .iter()
-                .any(|bucket| bucket.load(atomic::Ordering::Relaxed))
+            group.dirty.any(atomic::Ordering::Relaxed)
         })
     }
 
@@ -6405,7 +6407,7 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
                     bucket.sorted_index = sorted_index;
                     bucket.entry = entry;
 
-                    group.dirty[*failed_bucket_index].store(true, atomic::Ordering::Relaxed);
+                    group.dirty.set(*failed_bucket_index, atomic::Ordering::Relaxed);
                 }
             }
             failed_count += failed.len();
@@ -6528,7 +6530,7 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
         };
         let mut fragment_count = 0;
         for group in self.group.iter() {
-            for bucket in group.bucket.iter().filter_map(|cell| cell.get()) {
+            for bucket in group.bucket.initialized() {
                 fragment_count += bucket.read().await.entry.len();
             }
         }
@@ -6603,7 +6605,7 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
             if entry.data != before {
                 entry.data.last_access = Self::last_access();
                 let flags = entry.data.flags;
-                group.dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+                group.dirty.set(bucket_index, atomic::Ordering::Relaxed);
                 drop(bucket);
                 self.flush_later(group_index, flags).await;
             }
@@ -6621,7 +6623,7 @@ impl crate::immutable_store::ImmutableStore for LocalImmutableStore {
             partition: destination_partition,
             data,
         });
-        group.dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+        group.dirty.set(bucket_index, atomic::Ordering::Relaxed);
         drop(bucket);
         self.flush_later(group_index, data.flags).await;
 
@@ -6920,7 +6922,7 @@ impl LocalImmutableStore {
                 "Verify dropped {dropped} unserviceable association(s) for {address}, across every partition that held one. The payload has to be stored again"
             );
 
-            self.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+            self.group[group_index].dirty.set(bucket_index, atomic::Ordering::Relaxed);
             drop(bucket);
 
             let _ = crate::immutable_store::ImmutableStore::flush(
@@ -7140,7 +7142,7 @@ pub(crate) async fn flush_locked_group(
     // two-phase branch - the needless level-marker write. A pending level
     // transition (`committed_level != active_buckets`) still has to be
     // completed even with no dirty bucket, so it is never skipped.
-    if !(0..group.dirty.len()).any(|bucket| selects(&group, bucket))
+    if !(0..BUCKET_COUNT).any(|bucket| selects(&group, bucket))
         && group.committed_level.load(atomic::Ordering::Relaxed)
             == group.bucket_count.load(atomic::Ordering::Relaxed)
     {
@@ -7191,7 +7193,7 @@ pub(crate) async fn flush_locked_group(
             first_err = Some(e);
         }
 
-        let mut commit = crate::local::fan_out::UnfinishedCommit::new(&group.dirty);
+        let mut commit = crate::local::fan_out::UnfinishedCommit::new(group.dirty.all());
         if first_err.is_none() {
             for bucket_index in 0..active_buckets {
                 let must_overwrite_old = bucket_index < committed_level;
@@ -7385,7 +7387,7 @@ async fn maybe_fan_out_immutable_group(
     }
     let mut b_max = 0usize;
     for bucket_index in 0..n {
-        if !group.dirty[bucket_index].load(atomic::Ordering::Relaxed) {
+        if !group.dirty.load(bucket_index, atomic::Ordering::Relaxed) {
             continue;
         }
         let bucket = group.bucket(bucket_index).read().await;
@@ -7444,7 +7446,7 @@ async fn maybe_fan_out_immutable_group(
         // file, or with nothing for a slot the old layout never wrote.
         bucket.deserialized = true;
         if count > 0 {
-            group.dirty[new_idx].store(true, atomic::Ordering::Relaxed);
+            group.dirty.set(new_idx, atomic::Ordering::Relaxed);
         }
     }
 

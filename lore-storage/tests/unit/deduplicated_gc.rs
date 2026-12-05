@@ -198,7 +198,7 @@ async fn store_holding(
         bucket.entry.push(entry);
         bucket.sorted_index.push(index as u32);
     }
-    group.dirty[0].store(true, atomic::Ordering::Relaxed);
+    group.dirty.set(0, atomic::Ordering::Relaxed);
     drop(bucket);
     (store, group_index, payloads)
 }
