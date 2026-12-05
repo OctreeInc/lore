@@ -734,17 +734,14 @@ async fn evict_bucket_unprotected_ignores_durable_flag() {
 
 /// A group of 256 buckets over a packstore in `dir`, outside any store.
 fn test_group(dir: &TempDir) -> Arc<lore_storage::local::immutable_store::ImmutableStoreGroup> {
-    use std::sync::OnceLock;
-
-    use lore_storage::local::immutable_store::BUCKET_COUNT;
     use lore_storage::local::immutable_store::ImmutableStoreGroup;
     use lore_storage::packstore::PackStore;
     use tokio::task::JoinSet;
 
     Arc::new(ImmutableStoreGroup {
-        bucket: [const { OnceLock::new() }; BUCKET_COUNT],
-        dirty: std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false)),
-        soft_dirty: std::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false)),
+        bucket: lore_storage::local::lazy_slots::LazySlots::new(),
+        dirty: lore_storage::local::lazy_slots::LazyFlags::new(),
+        soft_dirty: lore_storage::local::lazy_slots::LazyFlags::new(),
         bucket_count: std::sync::atomic::AtomicUsize::new(
             lore_storage::local::fan_out::FAN_OUT_LEVEL_MAX,
         ),

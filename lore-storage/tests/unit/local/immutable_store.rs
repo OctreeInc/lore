@@ -472,7 +472,7 @@ async fn a_flush_writes_a_bucket_whose_claimed_write_did_not_land() {
 
     // A write that took the lock and claimed the mark, and has not written the file.
     let writing = group.flush_lock.clone().lock_owned().await;
-    assert!(group.dirty[0].swap(false, atomic::Ordering::Relaxed));
+    assert!(group.dirty.take(0, atomic::Ordering::Relaxed));
     let flushing: Arc<dyn lore_storage::immutable_store::ImmutableStore> = store.clone();
     let mut flush =
         lore_base::lore_spawn!(async move { flushing.flush(FlushOptions::default()).await });
@@ -483,7 +483,7 @@ async fn a_flush_writes_a_bucket_whose_claimed_write_did_not_land() {
         "the flush returned while a claimed bucket write held the group"
     );
     // The write ends without landing, which flags the bucket again before the lock goes.
-    group.dirty[0].store(true, atomic::Ordering::Relaxed);
+    group.dirty.set(0, atomic::Ordering::Relaxed);
     drop(writing);
     flush.await.expect("flush task").expect("flush");
 
@@ -518,7 +518,7 @@ async fn a_flush_skips_no_group_whose_claimed_write_did_not_land() {
     // the file. The flush is held before it tries each group's lock, so that the write can end
     // between its reads of the two groups.
     let writing = group.flush_lock.clone().lock_owned().await;
-    assert!(group.dirty[0].swap(false, atomic::Ordering::Relaxed));
+    assert!(group.dirty.take(0, atomic::Ordering::Relaxed));
     let scanning: Vec<_> = (0..=claimed_group)
         .map(|_| pause_at(PausePoint::Scanning))
         .collect();
@@ -531,7 +531,7 @@ async fn a_flush_skips_no_group_whose_claimed_write_did_not_land() {
     }
     scanning[claimed_group].reached.notified().await;
     // The write ends without landing, which flags the bucket again before the lock goes.
-    group.dirty[0].store(true, atomic::Ordering::Relaxed);
+    group.dirty.set(0, atomic::Ordering::Relaxed);
     drop(writing);
     scanning[claimed_group].resume.notify_one();
     flush.await.expect("flush task").expect("flush");
@@ -1012,10 +1012,7 @@ async fn a_delayed_flush_rolls_a_pending_commit_forward_before_it_writes_a_bucke
         assert_eq!(group.committed_level.load(atomic::Ordering::Relaxed), level);
         assert!(!pending.exists(), "the commit left its level.pending");
         assert!(
-            group
-                .dirty
-                .iter()
-                .all(|dirty| !dirty.load(atomic::Ordering::Relaxed)),
+            !group.dirty.any(atomic::Ordering::Relaxed),
             "a bucket was left dirty"
         );
     }
@@ -2163,8 +2160,8 @@ async fn size_eviction_leaves_a_bucket_with_nothing_evictable_clean() {
         put_payload(&store, partition, Context::default(), payload, false).await;
     }
     let group = &store.group[group_index];
-    for dirty in &group.dirty {
-        dirty.store(false, atomic::Ordering::Relaxed);
+    for bucket_index in 0..BUCKET_COUNT {
+        group.dirty.clear(bucket_index, atomic::Ordering::Relaxed);
     }
 
     let target_size = durable_payloads.len() * PAYLOAD_SIZE;
@@ -2175,9 +2172,9 @@ async fn size_eviction_leaves_a_bucket_with_nothing_evictable_clean() {
         .await;
 
     assert!(evicted > 0, "the bucket of durable payloads evicts");
-    assert!(group.dirty[durable_bucket].load(atomic::Ordering::Relaxed));
+    assert!(group.dirty.load(durable_bucket, atomic::Ordering::Relaxed));
     assert!(
-        !group.dirty[local_bucket].load(atomic::Ordering::Relaxed),
+        !group.dirty.load(local_bucket, atomic::Ordering::Relaxed),
         "the bucket of local payloads is not marked for writing"
     );
 }
@@ -3182,8 +3179,8 @@ const STALE_ACCESS: u64 = 1;
 /// rather than derives.
 async fn populated_bucket(store: &Arc<LocalImmutableStore>) -> (usize, usize) {
     for (group_index, group) in store.group.iter().enumerate() {
-        for (bucket_index, cell) in group.bucket.iter().enumerate() {
-            if let Some(bucket) = cell.get()
+        for bucket_index in 0..BUCKET_COUNT {
+            if let Some(bucket) = group.bucket.get(bucket_index)
                 && !bucket.read().await.entry.is_empty()
             {
                 return (group_index, bucket_index);
@@ -3253,7 +3250,7 @@ async fn backdated_fragment(
     group.bucket(bucket_index).write().await.entry[0]
         .data
         .last_access = stamp;
-    group.dirty[bucket_index].store(false, atomic::Ordering::Relaxed);
+    group.dirty.clear(bucket_index, atomic::Ordering::Relaxed);
 
     ((group_index, bucket_index), partition, address)
 }
@@ -3284,7 +3281,7 @@ async fn resolve_one_fragment(atime: bool, stamp: u64, lookup: Lookup) -> (u64, 
         group.bucket(bucket_index).read().await.entry[0]
             .data
             .last_access,
-        group.dirty[bucket_index].load(atomic::Ordering::Relaxed),
+        group.dirty.load(bucket_index, atomic::Ordering::Relaxed),
     )
 }
 
@@ -3403,7 +3400,7 @@ async fn a_read_stamp_leaves_the_bucket_clean_and_a_write_stamp_does_not() {
     let ((group_index, bucket_index), partition, address) =
         backdated_fragment(&store, STALE_ACCESS).await;
     let group = store.group[group_index].clone();
-    let dirty = || group.dirty[bucket_index].load(atomic::Ordering::Relaxed);
+    let dirty = || group.dirty.load(bucket_index, atomic::Ordering::Relaxed);
     assert!(!dirty(), "the helper leaves the bucket clean");
 
     store
@@ -3644,7 +3641,7 @@ async fn a_delayed_flush_with_nothing_to_write_claims_nothing() {
         .await
         .unwrap();
     let ((group_index, _), _, _) = backdated_fragment(&store, STALE_ACCESS).await;
-    store.group[group_index].dirty[0].store(true, atomic::Ordering::Relaxed);
+    store.group[group_index].dirty.set(0, atomic::Ordering::Relaxed);
     store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
 
     let epoch = dir.to_path_buf().join("immutable").join("epoch");
@@ -4073,7 +4070,7 @@ async fn a_flush_with_nothing_to_write_announces_nothing() {
         .unwrap();
     let lock = store.lock.clone().expect("a disk-backed store has a lock");
     let ((group_index, bucket_index), _, _) = backdated_fragment(&store, STALE_ACCESS).await;
-    store.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+    store.group[group_index].dirty.set(bucket_index, atomic::Ordering::Relaxed);
     store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
 
     let epoch = dir.to_path_buf().join("immutable").join("epoch");
@@ -4101,7 +4098,7 @@ async fn a_read_stamp_reaches_disk_without_announcing_a_change() {
         backdated_fragment(&store, STALE_ACCESS).await;
     // Written once as a change, so the group's level is committed and the stamp below
     // goes through the regular path.
-    store.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+    store.group[group_index].dirty.set(bucket_index, atomic::Ordering::Relaxed);
     lore_storage::immutable_store::ImmutableStore::flush(store.clone(), FlushOptions::SYNC_DATA)
         .await
         .unwrap();
@@ -4175,7 +4172,7 @@ async fn a_read_through_the_store_records_its_stamp_as_a_read() {
         .unwrap();
     let group = &store.group[group_index];
     assert!(
-        !group.dirty[bucket_index].load(atomic::Ordering::Relaxed),
+        !group.dirty.load(bucket_index, atomic::Ordering::Relaxed),
         "a query is not a change"
     );
     assert!(
@@ -4209,7 +4206,7 @@ async fn an_eviction_writes_what_it_evicted_and_releases_the_store() {
     .unwrap();
     let lock = store.lock.clone().expect("a disk-backed store has a lock");
     let ((group_index, bucket_index), _, _) = backdated_fragment(&store, STALE_ACCESS).await;
-    store.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+    store.group[group_index].dirty.set(bucket_index, atomic::Ordering::Relaxed);
     store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
     let epoch = dir.to_path_buf().join("immutable").join("epoch");
     let before = std::fs::read(&epoch).ok();
@@ -4256,7 +4253,7 @@ async fn an_eviction_writes_on_its_own_claim_past_another_span() {
     .unwrap();
     let lock = store.lock.clone().expect("a disk-backed store has a lock");
     let ((group_index, bucket_index), _, _) = backdated_fragment(&store, STALE_ACCESS).await;
-    store.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+    store.group[group_index].dirty.set(bucket_index, atomic::Ordering::Relaxed);
     store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
 
     let span = ImmutableStore::hold_for_command(store.clone())
@@ -4383,7 +4380,7 @@ async fn a_healing_verify_releases_the_store() {
         .unwrap();
     let lock = store.lock.clone().expect("a disk-backed store has a lock");
     let ((group_index, bucket_index), _, _) = backdated_fragment(&store, STALE_ACCESS).await;
-    store.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+    store.group[group_index].dirty.set(bucket_index, atomic::Ordering::Relaxed);
     store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
 
     store.clone().verify(true).await.unwrap();
@@ -4536,8 +4533,8 @@ async fn a_flush_settles_an_emptied_bucket_it_has_nothing_to_write_for() {
     let lock = store.lock.clone().expect("a disk-backed store has a lock");
     let group = store.group[0].clone();
     let _ = group.bucket(0);
-    group.dirty[0].store(true, atomic::Ordering::Relaxed);
-    group.soft_dirty[0].store(true, atomic::Ordering::Relaxed);
+    group.dirty.set(0, atomic::Ordering::Relaxed);
+    group.soft_dirty.set(0, atomic::Ordering::Relaxed);
 
     store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
     assert!(!group.needs_flush(0), "the flags were settled");
@@ -4601,7 +4598,7 @@ async fn a_background_pass_leaves_a_store_in_use_for_later() {
     .await
     .unwrap();
     let ((group_index, bucket_index), _, _) = backdated_fragment(&store, STALE_ACCESS).await;
-    store.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+    store.group[group_index].dirty.set(bucket_index, atomic::Ordering::Relaxed);
     store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
 
     let elsewhere = lore_base::fs::lock::FSLock::acquire_exact_path(
@@ -4644,7 +4641,7 @@ async fn a_compaction_pass_decides_again_from_a_store_its_claim_reloaded() {
         .await
         .unwrap();
     let ((group_index, bucket_index), _, _) = backdated_fragment(&store, STALE_ACCESS).await;
-    store.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+    store.group[group_index].dirty.set(bucket_index, atomic::Ordering::Relaxed);
     store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
     let held_in_memory = store.packstore_total_size().await;
     assert!(
@@ -4702,7 +4699,7 @@ async fn a_compaction_whose_write_claim_reloaded_the_store_rewrites_nothing() {
         .unwrap();
     let ((group_index, bucket_index), partition, address) =
         backdated_fragment(&store, STALE_ACCESS).await;
-    store.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+    store.group[group_index].dirty.set(bucket_index, atomic::Ordering::Relaxed);
     store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
 
     // Held, so the pass stops between the buckets it loads and the write claim it takes.
@@ -4807,14 +4804,14 @@ async fn a_change_that_fails_to_reach_disk_keeps_its_flag_and_the_claim() {
         let group = store.group[group_index].clone();
         // Written once, so the group's level is committed and the write below takes the
         // regular path to the bucket's own file.
-        group.dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+        group.dirty.set(bucket_index, atomic::Ordering::Relaxed);
         store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
         assert!(!lock.is_held());
 
         block_bucket_file(&store, group_index, bucket_index);
         // A change, made the way every change is: under a write claim.
         drop(store.hold(Intent::Write).await.unwrap());
-        group.dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+        group.dirty.set(bucket_index, atomic::Ordering::Relaxed);
 
         assert!(
             store
@@ -4828,7 +4825,7 @@ async fn a_change_that_fails_to_reach_disk_keeps_its_flag_and_the_claim() {
             "sync_data {sync_data}: the bucket cannot be written"
         );
         assert!(
-            group.dirty[bucket_index].load(atomic::Ordering::Relaxed),
+            group.dirty.load(bucket_index, atomic::Ordering::Relaxed),
             "sync_data {sync_data}: the change keeps its flag, to be written again"
         );
         assert!(
@@ -4853,13 +4850,13 @@ async fn a_stamp_that_fails_to_reach_disk_stays_a_stamp() {
         let ((group_index, bucket_index), partition, address) =
             backdated_fragment(&store, STALE_ACCESS).await;
         let group = store.group[group_index].clone();
-        group.dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+        group.dirty.set(bucket_index, atomic::Ordering::Relaxed);
         store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
 
         block_bucket_file(&store, group_index, bucket_index);
         store.find(partition, address, Lookup::Read).await.unwrap();
         assert!(
-            group.soft_dirty[bucket_index].load(atomic::Ordering::Relaxed),
+            group.soft_dirty.load(bucket_index, atomic::Ordering::Relaxed),
             "the read stamped the bucket"
         );
 
@@ -4875,11 +4872,11 @@ async fn a_stamp_that_fails_to_reach_disk_stays_a_stamp() {
             "sync_data {sync_data}: the bucket cannot be written"
         );
         assert!(
-            group.soft_dirty[bucket_index].load(atomic::Ordering::Relaxed),
+            group.soft_dirty.load(bucket_index, atomic::Ordering::Relaxed),
             "sync_data {sync_data}: the stamp keeps its flag, to be written again"
         );
         assert!(
-            !group.dirty[bucket_index].load(atomic::Ordering::Relaxed),
+            !group.dirty.load(bucket_index, atomic::Ordering::Relaxed),
             "sync_data {sync_data}: and is still not a change"
         );
         assert!(
@@ -4904,7 +4901,7 @@ async fn a_flush_that_fails_to_commit_its_level_keeps_the_store_claimed_until_on
         .unwrap();
     let lock = store.lock.clone().expect("a disk-backed store has a lock");
     let ((group_index, bucket_index), _, _) = backdated_fragment(&store, STALE_ACCESS).await;
-    store.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+    store.group[group_index].dirty.set(bucket_index, atomic::Ordering::Relaxed);
 
     // A group's first flush commits its level through `level.pending`, after writing
     // its buckets; a directory there fails the commit.
@@ -4956,7 +4953,7 @@ async fn a_flush_reloads_a_changed_store_before_it_writes() {
         .await
         .unwrap();
     let ((group_index, bucket_index), _, address) = backdated_fragment(&mine, STALE_ACCESS).await;
-    mine.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+    mine.group[group_index].dirty.set(bucket_index, atomic::Ordering::Relaxed);
     mine.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
 
     // Another store on the directory adds the same content under a second partition.
@@ -4982,7 +4979,7 @@ async fn a_flush_reloads_a_changed_store_before_it_writes() {
     theirs.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
 
     // A flag on this store's copy of the bucket, which no longer describes it.
-    mine.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+    mine.group[group_index].dirty.set(bucket_index, atomic::Ordering::Relaxed);
     mine.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
 
     let root = mine.path.clone().expect("a disk-backed store has a path");
@@ -5015,13 +5012,13 @@ async fn a_flush_of_a_change_announces_it_without_a_write_claim_behind_it() {
         .unwrap();
     let lock = store.lock.clone().expect("a disk-backed store has a lock");
     let ((group_index, bucket_index), _, _) = backdated_fragment(&store, STALE_ACCESS).await;
-    store.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+    store.group[group_index].dirty.set(bucket_index, atomic::Ordering::Relaxed);
     store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
     assert!(!lock.is_held());
 
     let epoch = dir.to_path_buf().join("immutable").join("epoch");
     let before = std::fs::read(&epoch).ok();
-    store.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+    store.group[group_index].dirty.set(bucket_index, atomic::Ordering::Relaxed);
     store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
 
     assert_ne!(
@@ -5048,7 +5045,7 @@ async fn a_delayed_flush_writes_stamps_without_announcing_them() {
     let lock = store.lock.clone().expect("a disk-backed store has a lock");
     let ((group_index, bucket_index), partition, address) =
         backdated_fragment(&store, STALE_ACCESS).await;
-    store.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+    store.group[group_index].dirty.set(bucket_index, atomic::Ordering::Relaxed);
     store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
 
     let epoch = dir.to_path_buf().join("immutable").join("epoch");
@@ -5138,8 +5135,8 @@ async fn invalidating_a_group_takes_the_surveyed_levels_and_clears_its_flags() {
         .unwrap();
     let group = store.group[0].clone();
     let _ = group.bucket(3);
-    group.dirty[3].store(true, atomic::Ordering::Relaxed);
-    group.soft_dirty[5].store(true, atomic::Ordering::Relaxed);
+    group.dirty.set(3, atomic::Ordering::Relaxed);
+    group.soft_dirty.set(5, atomic::Ordering::Relaxed);
 
     group.invalidate(64, 32, 7).await;
 
@@ -7494,10 +7491,7 @@ mod obliteration {
         });
         wait_until(
             || {
-                group
-                    .dirty
-                    .iter()
-                    .any(|flag| flag.load(atomic::Ordering::Relaxed))
+                group.dirty.any(atomic::Ordering::Relaxed)
             },
             &obliterate_task,
         )
@@ -8318,7 +8312,7 @@ mod put_validation {
             for entry in bucket.entry.iter_mut() {
                 entry.data.flags &= !F::PayloadStoredLocal.bits();
             }
-            group.dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+            group.dirty.set(bucket_index, atomic::Ordering::Relaxed);
             drop(bucket);
             dyn_store
                 .flush(FlushOptions::SYNC_DATA)
@@ -8740,7 +8734,7 @@ async fn a_failed_bucket_write_leaves_the_bucket_dirty() {
     put_payload(&store, partition, Context::default(), &payloads[1], false).await;
     let _ = store.clone().flush(FlushOptions::default()).await;
 
-    assert!(store.group[group_index].dirty[0].load(atomic::Ordering::Relaxed));
+    assert!(store.group[group_index].dirty.load(0, atomic::Ordering::Relaxed));
     let mut temporary = bucket_path.into_os_string();
     temporary.push(".tmp");
     assert!(!Path::new(&temporary).exists());
@@ -8766,7 +8760,7 @@ async fn a_failed_fan_out_commit_leaves_its_buckets_dirty() {
         std::fs::write(pending.join("blocker"), b"x").unwrap();
 
         assert!(store.clone().flush(FlushOptions::default()).await.is_err());
-        assert!(store.group[group_index].dirty[0].load(atomic::Ordering::Relaxed));
+        assert!(store.group[group_index].dirty.load(0, atomic::Ordering::Relaxed));
 
         std::fs::remove_dir_all(&pending).unwrap();
         store.clone().flush(FlushOptions::default()).await.unwrap();
@@ -8984,7 +8978,7 @@ async fn no_bucket_file_is_written_while_a_fan_out_is_uncommitted() {
 
         assert_eq!(std::fs::read(&bucket_path).unwrap(), committed);
         assert!(!format_bucket_path(&dir.join("immutable"), group_index, 1).exists());
-        assert!(group.dirty[0].load(atomic::Ordering::Relaxed));
+        assert!(group.dirty.load(0, atomic::Ordering::Relaxed));
         std::fs::remove_dir_all(&pending).unwrap();
         store.clone().flush(FlushOptions::default()).await.unwrap();
     }
@@ -9897,7 +9891,7 @@ async fn a_bucket_file_holds_the_sizes_its_header_has_no_room_for_after_its_entr
         .await
         .unwrap();
     assert_payloads_read_back(&store, partition, [(address, payloads[0].clone())]).await;
-    assert!(!store.group[group_index].dirty[bucket_index].load(atomic::Ordering::Relaxed));
+    assert!(!store.group[group_index].dirty.load(bucket_index, atomic::Ordering::Relaxed));
 }
 
 /// A bucket write that would record more packfile sizes than a bucket file holds syncs every
@@ -9994,7 +9988,7 @@ async fn payloads_past_the_end_of_their_packfile_are_cleared_when_their_bucket_l
         ),
         (0, 0)
     );
-    assert!(store.group[group_index].dirty[0].load(atomic::Ordering::Relaxed));
+    assert!(store.group[group_index].dirty.load(0, atomic::Ordering::Relaxed));
     assert!(store.clone().get(partition, addresses[1]).await.is_err());
 
     let third = put_payload(&store, partition, Context::default(), &payloads[2], false).await;
@@ -10079,7 +10073,7 @@ async fn a_bucket_file_recording_no_sizes_is_trusted() {
             .pack_file,
         1
     );
-    assert!(!store.group[group_index].dirty[0].load(atomic::Ordering::Relaxed));
+    assert!(!store.group[group_index].dirty.load(0, atomic::Ordering::Relaxed));
 }
 
 /// A bucket file whose header counts more packfile sizes than follow its entries, as when a crash
@@ -10395,7 +10389,7 @@ mod evict {
         let payloads = [(kept[0].clone(), false), (evictable[0].clone(), true)];
         let (store, written) = store_with_written(&dir, settings, &payloads).await;
         let (stamped, stamped_bucket) = written[0];
-        store.group[stamped].soft_dirty[stamped_bucket].store(true, atomic::Ordering::Relaxed);
+        store.group[stamped].soft_dirty.set(stamped_bucket, atomic::Ordering::Relaxed);
 
         assert_eq!(
             store.clone().evict(1, false, None).await.unwrap(),
@@ -10466,7 +10460,7 @@ mod evict {
         let (store, written) =
             store_with_written(&dir, background_settings(true), &two_groups()).await;
         let (group_index, bucket_index) = written[0];
-        store.group[group_index].dirty[bucket_index].store(true, atomic::Ordering::Relaxed);
+        store.group[group_index].dirty.set(bucket_index, atomic::Ordering::Relaxed);
         store.stop_requests.fetch_add(1, atomic::Ordering::Relaxed);
 
         assert_eq!(store.clone().evict(1, false, None).await.unwrap(), 0);
