@@ -113,9 +113,14 @@ type StreamItem<K, S> = (K, oneshot::Sender<Result<S, ProtocolError>>);
 /// that never established, since the sender is handed out before the RPC is attempted. By
 /// the time a request observes a failure the flag has settled: either the reader task
 /// answered it, or the task exited and dropped the channel.
+///
+/// The stream's task holds only `opened`, never the sender. The last sender dropping is what
+/// ends the request stream and so the RPC: a task holding one would keep a stream whose session
+/// stopped open, and counted against the connection's concurrent streams, for as long as the
+/// connection lives.
 struct StreamState<K, S> {
     sender: mpsc::Sender<StreamItem<K, S>>,
-    opened: AtomicBool,
+    opened: Arc<AtomicBool>,
 }
 
 type StreamHandle<K, S> = Arc<StreamState<K, S>>;
@@ -985,9 +990,9 @@ impl StorageService {
         let (tx, mut rx) = mpsc::channel(STREAM_WRITE_BUFFER_SIZE);
         let handle = Arc::new(StreamState {
             sender: tx,
-            opened: AtomicBool::new(false),
+            opened: Arc::new(AtomicBool::new(false)),
         });
-        let state = handle.clone();
+        let opened = Arc::clone(&handle.opened);
         let pending = Arc::new(DashMap::<
             u64,
             oneshot::Sender<Result<Arc<storage_v1::GetResolvedResponse>, ProtocolError>>,
@@ -1018,7 +1023,7 @@ impl StorageService {
 
             let mut responses = match client.get_resolved(req).await {
                 Ok(response) => {
-                    state.opened.store(true, Ordering::Relaxed);
+                    opened.store(true, Ordering::Relaxed);
                     response.into_inner()
                 }
                 Err(status) => {
@@ -1069,9 +1074,9 @@ impl StorageService {
         let (tx, mut rx) = mpsc::channel(STREAM_WRITE_BUFFER_SIZE);
         let handle = Arc::new(StreamState {
             sender: tx,
-            opened: AtomicBool::new(false),
+            opened: Arc::new(AtomicBool::new(false)),
         });
-        let state = handle.clone();
+        let opened = Arc::clone(&handle.opened);
         let pending = Arc::new(DashMap::<
             u64,
             oneshot::Sender<Result<Arc<storage_v1::PutResolvedResponse>, ProtocolError>>,
@@ -1102,7 +1107,7 @@ impl StorageService {
 
             let mut responses = match client.put_resolved(req).await {
                 Ok(response) => {
-                    state.opened.store(true, Ordering::Relaxed);
+                    opened.store(true, Ordering::Relaxed);
                     response.into_inner()
                 }
                 Err(status) => {
@@ -1152,9 +1157,9 @@ impl StorageService {
         let (tx, mut rx) = mpsc::channel(STREAM_WRITE_BUFFER_SIZE);
         let handle = Arc::new(StreamState {
             sender: tx,
-            opened: AtomicBool::new(false),
+            opened: Arc::new(AtomicBool::new(false)),
         });
-        let state = handle.clone();
+        let opened = Arc::clone(&handle.opened);
         let inflight: Arc<Inflight<(model_v1::Fragment, Bytes)>> = Arc::new(DashMap::new());
 
         let request_inflight = inflight.clone();
@@ -1173,7 +1178,7 @@ impl StorageService {
 
             match client.get(req).await {
                 Ok(response) => {
-                    state.opened.store(true, Ordering::Relaxed);
+                    opened.store(true, Ordering::Relaxed);
                     pump_responses(response.into_inner(), inflight, Verb::Get, Some).await;
                 }
                 Err(status) => {
@@ -1197,9 +1202,9 @@ impl StorageService {
         let (tx, mut rx) = mpsc::channel(STREAM_WRITE_BUFFER_SIZE);
         let handle = Arc::new(StreamState {
             sender: tx,
-            opened: AtomicBool::new(false),
+            opened: Arc::new(AtomicBool::new(false)),
         });
-        let state = handle.clone();
+        let opened = Arc::clone(&handle.opened);
         let inflight: Arc<Inflight<(model_v1::Fragment, Bytes)>> = Arc::new(DashMap::new());
 
         let request_inflight = inflight.clone();
@@ -1218,7 +1223,7 @@ impl StorageService {
 
             match client.get_metadata(req).await {
                 Ok(response) => {
-                    state.opened.store(true, Ordering::Relaxed);
+                    opened.store(true, Ordering::Relaxed);
                     pump_responses(response.into_inner(), inflight, Verb::GetMetadata, Some).await;
                 }
                 Err(status) => {
@@ -1240,9 +1245,9 @@ impl StorageService {
             mpsc::channel::<StreamItem<storage_v1::PutRequest, ()>>(STREAM_WRITE_BUFFER_SIZE);
         let handle = Arc::new(StreamState {
             sender: tx,
-            opened: AtomicBool::new(false),
+            opened: Arc::new(AtomicBool::new(false)),
         });
-        let state = handle.clone();
+        let opened = Arc::clone(&handle.opened);
         let inflight: Arc<Inflight<()>> = Arc::new(DashMap::new());
 
         let request_inflight = inflight.clone();
@@ -1266,7 +1271,7 @@ impl StorageService {
 
             match client.put(req).await {
                 Ok(response) => {
-                    state.opened.store(true, Ordering::Relaxed);
+                    opened.store(true, Ordering::Relaxed);
                     pump_responses(response.into_inner(), inflight, Verb::Put, Some).await;
                 }
                 Err(status) => {
@@ -1288,9 +1293,9 @@ impl StorageService {
             mpsc::channel::<StreamItem<storage_v1::CopyRequest, ()>>(STREAM_WRITE_BUFFER_SIZE);
         let handle = Arc::new(StreamState {
             sender: tx,
-            opened: AtomicBool::new(false),
+            opened: Arc::new(AtomicBool::new(false)),
         });
-        let state = handle.clone();
+        let opened = Arc::clone(&handle.opened);
         let inflight: Arc<Inflight<()>> = Arc::new(DashMap::new());
         let routing = Arc::new(parking_lot::Mutex::new(CopyRouting::default()));
         let (resend, mut resent) = mpsc::unbounded_channel::<storage_v1::CopyRequest>();
@@ -1336,7 +1341,7 @@ impl StorageService {
 
             match client.copy(req).await {
                 Ok(response) => {
-                    state.opened.store(true, Ordering::Relaxed);
+                    opened.store(true, Ordering::Relaxed);
                     pump_responses(response.into_inner(), inflight, Verb::Copy, route).await;
                 }
                 Err(status) => {

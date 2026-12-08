@@ -54,12 +54,14 @@ enum KillMode {
 }
 
 /// Kills the first `Get` stream it accepts, then serves every later stream normally. Records the
-/// target context of each copy it reads, and answers a copy after [`COPY_DELAY`].
+/// target context of each copy it reads, and answers a copy after [`COPY_DELAY`]. Counts the
+/// `Get` and `Put` streams whose client ended its side.
 struct StreamKillingServer {
     accepted: Arc<AtomicUsize>,
     requests_read: Arc<AtomicUsize>,
     kill_mode: KillMode,
     copied: Arc<Mutex<Vec<Bytes>>>,
+    requests_ended: Arc<AtomicUsize>,
 }
 
 /// How long the test server holds a copy before answering it, long enough for a concurrent
@@ -96,6 +98,7 @@ impl StorageServiceV1 for StreamKillingServer {
         }
         let mut requests = request.into_inner();
         let requests_read = self.requests_read.clone();
+        let requests_ended = self.requests_ended.clone();
 
         let stream = async_stream::stream! {
             if attempt == 0 {
@@ -125,6 +128,7 @@ impl StorageServiceV1 for StreamKillingServer {
                     status: Some(status),
                 });
             }
+            requests_ended.fetch_add(1, Ordering::SeqCst);
         };
 
         Ok(Response::new(Box::pin(stream) as Self::GetStream))
@@ -182,6 +186,7 @@ impl StorageServiceV1 for StreamKillingServer {
         request: Request<Streaming<storage_v1::PutRequest>>,
     ) -> Result<Response<Self::PutStream>, Status> {
         let mut requests = request.into_inner();
+        let requests_ended = self.requests_ended.clone();
         let stream = async_stream::stream! {
             while let Some(Ok(req)) = requests.next().await {
                 yield Ok(storage_v1::PutResponse {
@@ -189,6 +194,7 @@ impl StorageServiceV1 for StreamKillingServer {
                     status: None,
                 });
             }
+            requests_ended.fetch_add(1, Ordering::SeqCst);
         };
         Ok(Response::new(Box::pin(stream) as Self::PutStream))
     }
@@ -285,15 +291,33 @@ async fn start_test_connection(
     Arc<AtomicUsize>,
     Arc<Mutex<Vec<Bytes>>>,
 ) {
+    let (connection, accepted, requests_read, copied, _) =
+        start_test_connection_counting_ends(kill_mode).await;
+    (connection, accepted, requests_read, copied)
+}
+
+/// [`start_test_connection`], also handing back the count of `Get` and `Put` streams whose client
+/// ended its side.
+async fn start_test_connection_counting_ends(
+    kill_mode: KillMode,
+) -> (
+    Arc<lore_transport::grpc::GRPCConnection>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    Arc<Mutex<Vec<Bytes>>>,
+    Arc<AtomicUsize>,
+) {
     let accepted = Arc::new(AtomicUsize::new(0));
     let requests_read = Arc::new(AtomicUsize::new(0));
     let copied = Arc::new(Mutex::new(vec![]));
+    let requests_ended = Arc::new(AtomicUsize::new(0));
 
     let server = StreamKillingServer {
         accepted: accepted.clone(),
         requests_read: requests_read.clone(),
         kill_mode,
         copied: copied.clone(),
+        requests_ended: requests_ended.clone(),
     };
     let (addr, channel) = super::serve_logged(Routes::new(StorageServiceServer::new(server))).await;
 
@@ -301,7 +325,7 @@ async fn start_test_connection(
         format!("http://{addr}").parse().expect("test url"),
         channel,
     ));
-    (connection, accepted, requests_read, copied)
+    (connection, accepted, requests_read, copied, requests_ended)
 }
 
 /// Drive one `get` against a server that kills its first stream, and report how many
@@ -629,6 +653,52 @@ async fn put_treats_a_missing_status_as_success() {
         )
         .await
         .expect("a status-less put response must be taken as success");
+}
+
+/// Stopping a session ends its streams: the client closes its side, the server ends the RPC.
+///
+/// A stream left open when its session stops is never used again but still counts against the
+/// connection's concurrent streams. A client that starts a session per call, as a call that
+/// passes no correlation id does, then holds one more stream per remote read for as long as the
+/// connection lives, until a peer's stream limit queues its next call where the server never sees
+/// it.
+#[tokio::test]
+async fn stopping_a_session_ends_its_streams() {
+    let (connection, _, _, _, ended) =
+        start_test_connection_counting_ends(KillMode::CleanEnd).await;
+    let service = StorageService::new(connection);
+    let ctx = test_context();
+    let address = Address::zero_context_hash(Hash::from([0x44u8; 32]));
+    let fragment = Fragment {
+        flags: 0,
+        size_payload: TEST_PAYLOAD.len() as u32,
+        size_content: TEST_PAYLOAD.len() as u64,
+    };
+
+    service.get(1, &ctx, &address).await.expect("get answers");
+    service
+        .put(
+            1,
+            &ctx,
+            address,
+            fragment,
+            Some(Bytes::from_static(TEST_PAYLOAD)),
+        )
+        .await
+        .expect("put answers");
+    assert_eq!(ended.load(Ordering::SeqCst), 0, "both streams are open");
+
+    service.remove_session_streams(1);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while ended.load(Ordering::SeqCst) < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        ended.load(Ordering::SeqCst),
+        2,
+        "the stopped session's get and put streams must end on the server",
+    );
 }
 
 /// A stream that will not open hands straight off rather than reissuing.
