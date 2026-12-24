@@ -491,7 +491,7 @@ impl ImmutableStoreGroup {
     /// Whether this bucket is changed since its last write.
     #[inline]
     pub fn is_dirty(&self, bucket_index: usize) -> bool {
-        self.dirty[bucket_index].load(atomic::Ordering::Relaxed)
+        self.dirty.load(bucket_index, atomic::Ordering::Relaxed)
     }
 
     /// Whether any bucket of this group is changed since its last write.

@@ -3473,8 +3473,8 @@ async fn put_stale_payload(
         .unwrap();
     let group = &store.group[group_index];
     (
-        group.dirty[bucket_index].load(atomic::Ordering::Relaxed),
-        group.soft_dirty[bucket_index].load(atomic::Ordering::Relaxed),
+        group.dirty.load(bucket_index, atomic::Ordering::Relaxed),
+        group.soft_dirty.load(bucket_index, atomic::Ordering::Relaxed),
     )
 }
 
@@ -3502,8 +3502,8 @@ async fn a_put_of_a_new_row_sets_only_dirty() {
 
     let (group_index, bucket_index) = populated_bucket(&store).await;
     let group = &store.group[group_index];
-    assert!(group.dirty[bucket_index].load(atomic::Ordering::Relaxed));
-    assert!(!group.soft_dirty[bucket_index].load(atomic::Ordering::Relaxed));
+    assert!(group.dirty.load(bucket_index, atomic::Ordering::Relaxed));
+    assert!(!group.soft_dirty.load(bucket_index, atomic::Ordering::Relaxed));
 }
 
 /// A put of a new row whose lookup stamped a stale row of the same hash sets both flags.
@@ -5296,7 +5296,7 @@ async fn a_delayed_flush_leaves_a_group_holding_only_stamps() {
     .unwrap()
     .entry;
     assert_eq!(entry[0].data.last_access, STALE_ACCESS);
-    assert!(store.group[group_index].soft_dirty[bucket_index].load(atomic::Ordering::Relaxed));
+    assert!(store.group[group_index].soft_dirty.load(bucket_index, atomic::Ordering::Relaxed));
     assert_eq!(std::fs::read(&epoch).ok(), before);
     assert!(!lock.is_held());
 }
@@ -11173,7 +11173,7 @@ mod background_stamps {
     async fn stamp(store: &LocalImmutableStore, bucket: (usize, usize), payload: &[u8]) {
         backdate(store, bucket, payload).await;
         store.find(partition(), address_of(payload)).await.unwrap();
-        assert!(store.group[bucket.0].soft_dirty[bucket.1].load(atomic::Ordering::Relaxed));
+        assert!(store.group[bucket.0].soft_dirty.load(bucket.1, atomic::Ordering::Relaxed));
     }
 
     /// Adds a row for `payload` under another context, which sets `dirty` on its bucket and
@@ -11219,8 +11219,8 @@ mod background_stamps {
     ) -> (bool, bool) {
         let group = &store.group[group_index];
         (
-            group.dirty[bucket_index].load(atomic::Ordering::Relaxed),
-            group.soft_dirty[bucket_index].load(atomic::Ordering::Relaxed),
+            group.dirty.load(bucket_index, atomic::Ordering::Relaxed),
+            group.soft_dirty.load(bucket_index, atomic::Ordering::Relaxed),
         )
     }
 
@@ -11236,7 +11236,7 @@ mod background_stamps {
         let buckets = [written[0], written[1]];
         for (bucket, payload) in buckets.iter().zip(payloads) {
             backdate(&store, *bucket, payload).await;
-            store.group[bucket.0].dirty[bucket.1].store(true, atomic::Ordering::Relaxed);
+            store.group[bucket.0].dirty.at(bucket.1).store(true, atomic::Ordering::Relaxed);
         }
         store.clone().flush(FlushOptions::SYNC_DATA).await.unwrap();
         (store, buckets)
@@ -11279,7 +11279,7 @@ mod background_stamps {
         };
         stamp(&store, stamped, &payloads[1].0).await;
         let group = &store.group[changed.0];
-        group.dirty[changed.1].store(true, atomic::Ordering::Relaxed);
+        group.dirty.at(changed.1).store(true, atomic::Ordering::Relaxed);
         group.scheduled.store(true, atomic::Ordering::Relaxed);
         let stuck = group.flush_lock.clone().lock_owned().await;
         let first = lore_base::lore_spawn!(ImmutableStoreGroup::flush_delayed(
@@ -11591,8 +11591,8 @@ mod background_flush_hold {
             panic!("two groups were written");
         };
         let hold = store.clone().hold_background_flush();
-        store.group[stamped].soft_dirty[stamped_bucket].store(true, atomic::Ordering::Relaxed);
-        store.group[changed].dirty[changed_bucket].store(true, atomic::Ordering::Relaxed);
+        store.group[stamped].soft_dirty.at(stamped_bucket).store(true, atomic::Ordering::Relaxed);
+        store.group[changed].dirty.at(changed_bucket).store(true, atomic::Ordering::Relaxed);
 
         drop(hold);
 

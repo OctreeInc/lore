@@ -1831,8 +1831,7 @@ async fn store_chain_head(
                 .await;
             }
             return Ok(HeadUpdate {
-                success: true,
-                fast_forward_merged: false,
+                outcome: HeadOutcome::Stored,
                 revision: new_head,
                 revision_number,
             });

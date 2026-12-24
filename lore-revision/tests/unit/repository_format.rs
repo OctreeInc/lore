@@ -75,9 +75,9 @@ fn load_filter_lore_format_falls_back_to_urcignore() {
 
     let filter = load_filter(&dir).expect("filter should load");
     // The ignore filter should contain user-defined rules from .urcignore
-    // plus auto-generated exclusions (.urc, .lore, conflict suffixes).
-    // With one user rule ("secret.txt") and 6 auto-generated rules, we expect 7 lines.
-    assert_eq!(filter.ignore.len(), 7);
+    // plus auto-generated exclusions (.urc, .lore, .driveline, conflict suffixes).
+    // With one user rule ("secret.txt") and 7 auto-generated rules, we expect 8 lines.
+    assert_eq!(filter.ignore.len(), 8);
 }
 
 #[test]
@@ -93,8 +93,8 @@ fn load_filter_lore_format_prefers_loreignore() {
     std::fs::write(dir.join(".urcignore"), "secret.txt\n").expect("write .urcignore");
 
     let filter = load_filter(&dir).expect("filter should load");
-    // 2 user rules from .loreignore + 6 auto-generated = 8
-    assert_eq!(filter.ignore.len(), 8);
+    // 2 user rules from .loreignore + 7 auto-generated = 9
+    assert_eq!(filter.ignore.len(), 9);
 }
 
 #[test]
@@ -111,6 +111,6 @@ fn load_filter_urc_format_falls_back_to_urcignore() {
     std::fs::write(dir.join(DOT_URCIGNORE), "secret.txt\n").expect("write .urcignore");
 
     let filter = load_filter(&dir).expect("filter should load");
-    // One user rule ("secret.txt") + 6 auto-generated rules = 7 lines.
-    assert_eq!(filter.ignore.len(), 7);
+    // One user rule ("secret.txt") + 7 auto-generated rules = 8 lines.
+    assert_eq!(filter.ignore.len(), 8);
 }

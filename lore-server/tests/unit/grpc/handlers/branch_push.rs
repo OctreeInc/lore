@@ -3625,8 +3625,8 @@ mod push_backlog {
                 .await
                 .expect("a backlog on the head's line is a fast-forward");
 
-            assert!(result.success);
-            assert!(!result.fast_forward_merged);
+            assert_eq!(result.outcome, lore_server::grpc::handlers::branch_push::HeadOutcome::Stored);
+            assert_ne!(result.outcome, lore_server::grpc::handlers::branch_push::HeadOutcome::FastForwardMerged);
             assert_eq!(result.revision, tip);
             assert_eq!(result.revision_number, 4);
             assert_eq!(head_of(&repository, branch).await, tip);
@@ -3661,7 +3661,7 @@ mod push_backlog {
             let result = push_tip(&repository, branch, revisions[6].revision())
                 .await
                 .expect("push the backlog");
-            assert!(result.success);
+            assert_eq!(result.outcome, lore_server::grpc::handlers::branch_push::HeadOutcome::Stored);
 
             assert_eq!(
                 load_step_key(&repository, branch, 100).await,
@@ -3701,7 +3701,7 @@ mod push_backlog {
                 .await
                 .expect("a diverged push is answered, not failed");
 
-            assert!(!result.success);
+            assert!(matches!(result.outcome, lore_server::grpc::handlers::branch_push::HeadOutcome::Declined(_)));
             assert_eq!(result.revision, theirs);
             assert_eq!(result.revision_number, 0);
             assert_eq!(head_of(&repository, branch).await, theirs);
@@ -3795,7 +3795,7 @@ mod push_backlog {
                 .await
                 .expect("answered, not failed");
 
-            assert!(!result.success);
+            assert!(matches!(result.outcome, lore_server::grpc::handlers::branch_push::HeadOutcome::Declined(_)));
             assert_eq!(result.revision, head);
             assert_eq!(head_of(&repository, branch).await, head);
             assert_eq!(watched.swaps(), 0, "nothing was swapped");
@@ -3825,7 +3825,7 @@ mod push_backlog {
             let too_long = push_tip(&repository, branch, revisions[longest as usize].revision())
                 .await
                 .expect("answered, not failed");
-            assert!(!too_long.success);
+            assert!(matches!(too_long.outcome, lore_server::grpc::handlers::branch_push::HeadOutcome::Declined(_)));
             assert_eq!(head_of(&repository, branch).await, head);
             assert_eq!(watched.swaps(), 0);
 
@@ -3833,7 +3833,7 @@ mod push_backlog {
             let longest_move = push_tip(&repository, branch, tip)
                 .await
                 .expect("the longest backlog moves");
-            assert!(longest_move.success);
+            assert_eq!(longest_move.outcome, lore_server::grpc::handlers::branch_push::HeadOutcome::Stored);
             assert_eq!(longest_move.revision_number, longest + 1);
             assert_eq!(head_of(&repository, branch).await, tip);
             assert_eq!(watched.swaps(), 1);
@@ -3865,7 +3865,7 @@ mod push_backlog {
                 .await
                 .expect("a lost race is answered, not failed");
 
-            assert!(!result.success);
+            assert!(matches!(result.outcome, lore_server::grpc::handlers::branch_push::HeadOutcome::Declined(_)));
             assert_eq!(result.revision, theirs.revision());
             assert_eq!(
                 head_of(&repository, branch).await,
@@ -3901,7 +3901,7 @@ mod push_backlog {
                 .await
                 .expect("the move is decided again and taken");
 
-            assert!(result.success);
+            assert_eq!(result.outcome, lore_server::grpc::handlers::branch_push::HeadOutcome::Stored);
             assert_eq!(result.revision, tip);
             assert_eq!(head_of(&repository, branch).await, tip);
             assert_eq!(
@@ -3936,7 +3936,7 @@ mod push_backlog {
                 .await
                 .expect("the tip is stored on its parent");
 
-            assert!(result.success);
+            assert_eq!(result.outcome, lore_server::grpc::handlers::branch_push::HeadOutcome::Stored);
             assert_eq!(result.revision, tip);
             assert_eq!(result.revision_number, 4);
             assert_eq!(head_of(&repository, branch).await, tip);
